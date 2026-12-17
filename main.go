@@ -146,6 +146,14 @@ func proxyPorts(useTLS bool) []int {
 	return []int{80, 8080, 8880, 2052, 2082, 2086, 2095}
 }
 
+// 每轮只抽一次首测端口，确保 RTT 和下载测速使用同一端口。
+func roundPorts(useTLS bool) []int {
+	ports := proxyPorts(useTLS)
+	i := nextRandomIntn(len(ports))
+	ports[0], ports[i] = ports[i], ports[0]
+	return ports
+}
+
 func endpoint(ip string, port int) string {
 	return net.JoinHostPort(ip, strconv.Itoa(port))
 }
@@ -156,10 +164,10 @@ type speedResult struct {
 	center        string
 }
 
-// 只有默认端口达标后才继续测速。峰值相同时保留先测的端口。
-func bestPort(ip string, useTLS bool, target int, measure func(string, int, bool) (int, int, string)) (speedResult, bool) {
+// 只有首测端口达标后才继续测速。峰值相同时保留先测的端口。
+func bestPort(ip string, useTLS bool, target int, ports []int, measure func(string, int, bool) (int, int, string)) (speedResult, bool) {
 	var best speedResult
-	for i, port := range proxyPorts(useTLS) {
+	for i, port := range ports {
 		addr := endpoint(ip, port)
 		fmt.Println("正在测试", addr)
 		peak, ms, dc := measure(ip, port, useTLS)
@@ -203,6 +211,7 @@ func cloudflareTest(ipType int, useTLS bool, taskNum int, speed int) (string, in
 
 	for {
 		var rttResults []RTTResult
+		var ports []int
 		for {
 			sampled := randomSample(ipList, sampleSize)
 
@@ -213,9 +222,10 @@ func cloudflareTest(ipType int, useTLS bool, taskNum int, speed int) (string, in
 				testIPs = getRandomIPv4s(sampled)
 			}
 
-			fmt.Printf("已生成 %d 个测试 IP，开始 RTT 测试...\n", len(testIPs))
+			ports = roundPorts(useTLS)
+			fmt.Printf("已生成 %d 个测试 IP，本轮首测端口 %d，开始 RTT 测试...\n", len(testIPs), ports[0])
 
-			rttResults = runRTTTest(testIPs, taskNum, useTLS)
+			rttResults = runRTTTest(testIPs, taskNum, useTLS, ports[0])
 			if len(rttResults) > 0 {
 				break
 			}
@@ -224,12 +234,12 @@ func cloudflareTest(ipType int, useTLS bool, taskNum int, speed int) (string, in
 
 		fmt.Println("待测速的 IP 地址")
 		for _, r := range rttResults {
-			fmt.Printf("%s 往返延迟 %d 毫秒\n", endpoint(r.IP, proxyPorts(useTLS)[0]), r.LatencyMs)
+			fmt.Printf("%s 往返延迟 %d 毫秒\n", endpoint(r.IP, ports[0]), r.LatencyMs)
 		}
 
 		// 速度测试
 		for _, r := range rttResults {
-			if best, ok := bestPort(r.IP, useTLS, speed, runSpeedTestSimple); ok {
+			if best, ok := bestPort(r.IP, useTLS, speed, ports, runSpeedTestSimple); ok {
 				return best.address, best.peakKB, best.tcpMs, best.center
 			}
 		}
@@ -259,7 +269,7 @@ type RTTResult struct {
 }
 
 // runRTTTest 运行 RTT 测试（并发，带进度显示）
-func runRTTTest(ipList []string, taskNum int, useTLS bool) []RTTResult {
+func runRTTTest(ipList []string, taskNum int, useTLS bool, port int) []RTTResult {
 	if len(ipList) < taskNum {
 		taskNum = len(ipList)
 	}
@@ -287,7 +297,7 @@ func runRTTTest(ipList []string, taskNum int, useTLS bool) []RTTResult {
 				}
 			}()
 
-			avgMs := testRTT(ip, useTLS)
+			avgMs := testRTT(ip, useTLS, port)
 			if avgMs > 0 {
 				resultChan <- RTTResult{IP: ip, LatencyMs: avgMs}
 			}
@@ -320,9 +330,7 @@ func runRTTTest(ipList []string, taskNum int, useTLS bool) []RTTResult {
 
 // testRTT 测试单个 IP 的 RTT（TCP 连接 + 验证 CF-RAY）
 // 连续 3 次取 TCP 连接时间，取平均延迟，中间任何一次失败直接丢弃
-func testRTT(ip string, useTLS bool) int {
-	port := proxyPorts(useTLS)[0]
-
+func testRTT(ip string, useTLS bool, port int) int {
 	var totalMs int
 	for range 3 {
 		start := time.Now()
