@@ -164,10 +164,10 @@ type speedResult struct {
 	center        string
 }
 
-// 只有首测端口达标后才继续测速。峰值相同时保留先测的端口。
+// 测完同一 IP 的所有端口，再判断是否达到目标带宽。峰值相同时保留先测的端口。
 func bestPort(ip string, useTLS bool, target int, ports []int, measure func(string, int, bool) (int, int, string)) (speedResult, bool) {
 	var best speedResult
-	for i, port := range ports {
+	for _, port := range ports {
 		addr := endpoint(ip, port)
 		fmt.Println("正在测试", addr)
 		peak, ms, dc := measure(ip, port, useTLS)
@@ -179,12 +179,12 @@ func bestPort(ip string, useTLS bool, target int, ports []int, measure func(stri
 			fmt.Printf(", 数据中心 %s", dc)
 		}
 		fmt.Println()
-		if i == 0 && (peak == 0 || peak < target) {
-			return speedResult{}, false
-		}
 		if peak > best.peakKB {
 			best = speedResult{addr, peak, ms, dc}
 		}
+	}
+	if best.peakKB == 0 || best.peakKB < target {
+		return speedResult{}, false
 	}
 	return best, true
 }
@@ -232,7 +232,7 @@ func cloudflareTest(ipType int, useTLS bool, taskNum int, speed int) (string, in
 			fmt.Println("当前所有 IP 都存在 RTT 丢包，继续新的 RTT 测试...")
 		}
 
-		fmt.Println("待测速的 IP 地址")
+		fmt.Printf("按延迟从低到高测速，每个候选 IP 依次测试端口 %v\n", ports)
 		for _, r := range rttResults {
 			fmt.Printf("%s 往返延迟 %d 毫秒\n", endpoint(r.IP, ports[0]), r.LatencyMs)
 		}
