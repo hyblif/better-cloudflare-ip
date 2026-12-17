@@ -139,6 +139,48 @@ func runIPSelector(ipType int, useTLS bool) {
 	fmt.Println("总计用时:", int(endTime.Sub(startTime).Seconds()), "秒")
 }
 
+func proxyPorts(useTLS bool) []int {
+	if useTLS {
+		return []int{443, 2053, 2083, 2087, 2096, 8443}
+	}
+	return []int{80, 8080, 8880, 2052, 2082, 2086, 2095}
+}
+
+func endpoint(ip string, port int) string {
+	return net.JoinHostPort(ip, strconv.Itoa(port))
+}
+
+type speedResult struct {
+	address       string
+	peakKB, tcpMs int
+	center        string
+}
+
+// 只有默认端口达标后才继续测速。峰值相同时保留先测的端口。
+func bestPort(ip string, useTLS bool, target int, measure func(string, int, bool) (int, int, string)) (speedResult, bool) {
+	var best speedResult
+	for i, port := range proxyPorts(useTLS) {
+		addr := endpoint(ip, port)
+		fmt.Println("正在测试", addr)
+		peak, ms, dc := measure(ip, port, useTLS)
+		if dc != "" {
+			dc = lookupDataCenter(dc)
+		}
+		fmt.Printf("%s 峰值速度 %d kB/s", addr, peak)
+		if dc != "" {
+			fmt.Printf(", 数据中心 %s", dc)
+		}
+		fmt.Println()
+		if i == 0 && (peak == 0 || peak < target) {
+			return speedResult{}, false
+		}
+		if peak > best.peakKB {
+			best = speedResult{addr, peak, ms, dc}
+		}
+	}
+	return best, true
+}
+
 // cloudflareTest 核心测试逻辑
 func cloudflareTest(ipType int, useTLS bool, taskNum int, speed int) (string, int, int, string) {
 	downloadAllData()
@@ -182,28 +224,13 @@ func cloudflareTest(ipType int, useTLS bool, taskNum int, speed int) (string, in
 
 		fmt.Println("待测速的 IP 地址")
 		for _, r := range rttResults {
-			fmt.Printf("%s 往返延迟 %d 毫秒\n", r.IP, r.LatencyMs)
+			fmt.Printf("%s 往返延迟 %d 毫秒\n", endpoint(r.IP, proxyPorts(useTLS)[0]), r.LatencyMs)
 		}
 
 		// 速度测试
 		for _, r := range rttResults {
-			fmt.Println("正在测试", r.IP)
-			speedPort := 80
-			if useTLS {
-				speedPort = 443
-			}
-			maxSpeed, tcpMs, dc := runSpeedTestSimple(r.IP, speedPort, useTLS)
-			fmt.Printf("%s 峰值速度 %d kB/s", r.IP, maxSpeed)
-			if dc != "" {
-				fmt.Printf(", 数据中心 %s", lookupDataCenter(dc))
-			}
-			fmt.Println()
-
-			if maxSpeed >= speed {
-				if dc != "" {
-					return r.IP, maxSpeed, tcpMs, lookupDataCenter(dc)
-				}
-				return r.IP, maxSpeed, tcpMs, dc
+			if best, ok := bestPort(r.IP, useTLS, speed, runSpeedTestSimple); ok {
+				return best.address, best.peakKB, best.tcpMs, best.center
 			}
 		}
 		fmt.Println("当前所有 IP 都未达到期望带宽，重新开始新一轮测试...")
@@ -294,15 +321,12 @@ func runRTTTest(ipList []string, taskNum int, useTLS bool) []RTTResult {
 // testRTT 测试单个 IP 的 RTT（TCP 连接 + 验证 CF-RAY）
 // 连续 3 次取 TCP 连接时间，取平均延迟，中间任何一次失败直接丢弃
 func testRTT(ip string, useTLS bool) int {
-	port := 80
-	if useTLS {
-		port = 443
-	}
+	port := proxyPorts(useTLS)[0]
 
 	var totalMs int
 	for range 3 {
 		start := time.Now()
-		conn, err := net.DialTimeout("tcp", net.JoinHostPort(ip, strconv.Itoa(port)), 1*time.Second)
+		conn, err := net.DialTimeout("tcp", endpoint(ip, port), 1*time.Second)
 		if err != nil {
 			return 0
 		}
@@ -351,7 +375,7 @@ func runSpeedTestSimple(ip string, port int, useTLS bool) (int, int, string) {
 	transport := &http.Transport{
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			start := time.Now()
-			conn, err := net.Dial("tcp", net.JoinHostPort(ip, strconv.Itoa(port)))
+			conn, err := new(net.Dialer).DialContext(ctx, "tcp", endpoint(ip, port))
 			if err == nil {
 				tcpMs = int(time.Since(start).Milliseconds())
 			}
@@ -377,6 +401,9 @@ func runSpeedTestSimple(ip string, port int, useTLS bool) (int, int, string) {
 		return 0, 0, ""
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return 0, tcpMs, ""
+	}
 
 	cfRay := resp.Header.Get("CF-RAY")
 	dataCenter := extractDataCenter(cfRay)
@@ -445,10 +472,7 @@ func runSingleSpeedTest(useTLS bool) {
 	}
 	ip := strings.TrimSpace(scanner.Text())
 
-	defaultPort := 80
-	if useTLS {
-		defaultPort = 443
-	}
+	defaultPort := proxyPorts(useTLS)[0]
 
 	fmt.Printf("请输入需要测速的端口 (默认%d): ", defaultPort)
 	var port int
@@ -469,13 +493,14 @@ func runSingleSpeedTest(useTLS bool) {
 		port = defaultPort
 	}
 
-	fmt.Printf("正在测速 %s 端口 %d\n", ip, port)
+	addr := endpoint(ip, port)
+	fmt.Println("正在测速", addr)
 
 	speedKB, tcpMs, dc := runSpeedTestSimple(ip, port, useTLS)
 	if dc != "" {
-		fmt.Printf("%s 平均速度 %d kB/s, TCP延迟 %dms, 数据中心=%s\n", ip, speedKB, tcpMs, lookupDataCenter(dc))
+		fmt.Printf("%s 峰值速度 %d kB/s, TCP延迟 %dms, 数据中心=%s\n", addr, speedKB, tcpMs, lookupDataCenter(dc))
 	} else {
-		fmt.Printf("%s 平均速度 %d kB/s, TCP延迟 %dms\n", ip, speedKB, tcpMs)
+		fmt.Printf("%s 峰值速度 %d kB/s, TCP延迟 %dms\n", addr, speedKB, tcpMs)
 	}
 }
 
