@@ -126,11 +126,18 @@ func runIPSelector(ipType int, useTLS bool) {
 	// 执行 Cloudflare 测试
 	anycast, max, avgms, dataCenter := cloudflareTest(ipType, useTLS, taskNum, speed)
 
+	if anycast == "" {
+		return
+	}
 	realBandwidth := max / 128
 	endTime := time.Now()
 
 	fmt.Println()
-	fmt.Println("优选 IP:", anycast)
+	if max < speed {
+		fmt.Println("最快端口（未达到期望带宽）:", anycast)
+	} else {
+		fmt.Println("优选 IP:", anycast)
+	}
 	fmt.Println("设置带宽:", bandwidth, "Mbps")
 	fmt.Println("实测带宽:", realBandwidth, "Mbps")
 	fmt.Println("峰值速度:", max, "kB/s")
@@ -183,10 +190,7 @@ func bestPort(ip string, useTLS bool, target int, ports []int, measure func(stri
 			best = speedResult{addr, peak, ms, dc}
 		}
 	}
-	if best.peakKB == 0 || best.peakKB < target {
-		return speedResult{}, false
-	}
-	return best, true
+	return best, best.peakKB > 0 && best.peakKB >= target
 }
 
 // cloudflareTest 核心测试逻辑
@@ -232,14 +236,19 @@ func cloudflareTest(ipType int, useTLS bool, taskNum int, speed int) (string, in
 			fmt.Println("当前所有 IP 都存在 RTT 丢包，继续新的 RTT 测试...")
 		}
 
-		fmt.Printf("按延迟从低到高测速，每个候选 IP 依次测试端口 %v\n", ports)
+		fmt.Printf("本轮测速端口 %v\n", ports)
 		for _, r := range rttResults {
 			fmt.Printf("%s 往返延迟 %d 毫秒\n", endpoint(r.IP, ports[0]), r.LatencyMs)
 		}
 
 		// 速度测试
 		for _, r := range rttResults {
-			if best, ok := bestPort(r.IP, useTLS, speed, ports, runSpeedTestSimple); ok {
+			best, ok := bestPort(r.IP, useTLS, speed, ports, runSpeedTestSimple)
+			if useTLS && best.peakKB == 0 {
+				fmt.Println("最低延迟 IP 的所有 TLS 端口均未测得有效速度。")
+				return "", 0, 0, ""
+			}
+			if useTLS || ok {
 				return best.address, best.peakKB, best.tcpMs, best.center
 			}
 		}
@@ -314,18 +323,19 @@ func runRTTTest(ipList []string, taskNum int, useTLS bool, port int) []RTTResult
 		results = append(results, r)
 	}
 
-	// 按最小延迟排序，最多保留前 10 个进入速度测试
+	fmt.Printf("RTT 测试完成，%d/%d 个 IP 有效\n", len(results), total)
+	return speedCandidates(results, useTLS)
+}
+
+func speedCandidates(results []RTTResult, useTLS bool) []RTTResult {
 	sort.Slice(results, func(i, j int) bool {
 		return results[i].LatencyMs < results[j].LatencyMs
 	})
-
-	if len(results) > 10 {
-		fmt.Printf("RTT 测试完成，%d/%d 个 IP 有效，保留延迟最低的 10 个\n", len(results), total)
-		results = results[:10]
-	} else {
-		fmt.Printf("RTT 测试完成，%d/%d 个 IP 有效\n", len(results), total)
+	limit := 10
+	if useTLS {
+		limit = 1
 	}
-	return results
+	return results[:min(limit, len(results))]
 }
 
 // testRTT 测试单个 IP 的 RTT（TCP 连接 + 验证 CF-RAY）

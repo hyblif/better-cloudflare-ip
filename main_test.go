@@ -13,7 +13,8 @@ func TestBestPort(t *testing.T) {
 		speeds   []int
 		want     speedResult
 	}{
-		{"below target", "192.0.2.1", true, []int{8443, 2053, 2083, 2087, 2096, 443}, []int{127, 0, 15, 0, 0, 120}, speedResult{}},
+		{"below target", "192.0.2.1", true, []int{8443, 2053, 2083, 2087, 2096, 443}, []int{127, 0, 15, 0, 0, 120}, speedResult{"192.0.2.1:8443", 127, 10, "A"}},
+		{"all failed", "192.0.2.1", true, []int{443, 2053, 2083, 2087, 2096, 8443}, []int{0, 0, 0, 0, 0, 0}, speedResult{}},
 		{"8443 fails but 443 meets target", "192.0.2.1", true, []int{8443, 2053, 2083, 2087, 2096, 443}, []int{0, 0, 0, 0, 0, 128}, speedResult{"192.0.2.1:443", 128, 15, "F"}},
 		{"443 slow but 8443 faster", "192.0.2.1", true, []int{443, 2053, 2083, 2087, 2096, 8443}, []int{80, 129, 0, 0, 0, 200}, speedResult{"192.0.2.1:8443", 200, 15, "F"}},
 		{"TLS IPv6", "2001:db8::1", true, []int{8443, 2053, 2083, 2087, 2096, 443}, []int{128, 0, 130, 300, 200, 0}, speedResult{"[2001:db8::1]:2087", 300, 13, "D"}},
@@ -32,7 +33,7 @@ func TestBestPort(t *testing.T) {
 				calls = append(calls, port)
 				return tc.speeds[i], 10 + i, string(rune('A' + i))
 			})
-			if !slices.Equal(calls, tc.ports) || got != tc.want || ok != (tc.want.address != "") {
+			if !slices.Equal(calls, tc.ports) || got != tc.want || ok != (tc.want.peakKB >= 128) {
 				t.Fatalf("ports %v, result %+v, ok %v", calls, got, ok)
 			}
 		})
@@ -50,5 +51,18 @@ func TestRoundPorts(t *testing.T) {
 				t.Fatalf("ports %v, want %v", got, want)
 			}
 		}
+	}
+}
+
+func TestSpeedCandidates(t *testing.T) {
+	results := []RTTResult{{IP: "192.0.2.1", LatencyMs: 30}, {IP: "192.0.2.2", LatencyMs: 8}, {IP: "192.0.2.3", LatencyMs: 12}}
+	if got := speedCandidates(results, true); len(got) != 1 || got[0].IP != "192.0.2.2" {
+		t.Fatalf("expected only lowest RTT for TLS, got %v", got)
+	}
+	if got := speedCandidates(results, false); len(got) != 3 {
+		t.Fatalf("expected all three HTTP candidates, got %v", got)
+	}
+	if got := speedCandidates(nil, true); len(got) != 0 {
+		t.Fatal(got)
 	}
 }
