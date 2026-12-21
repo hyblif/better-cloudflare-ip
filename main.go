@@ -2,7 +2,6 @@ package main
 
 import (
 	"bufio"
-	"context"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
@@ -28,6 +27,7 @@ func main() {
 // 显示主菜单
 func showMenu() {
 	scanner := bufio.NewScanner(os.Stdin)
+
 	for {
 		fmt.Println("----------------------------------------")
 		fmt.Println("1. IPV4 优选 (TLS)")
@@ -54,17 +54,17 @@ func showMenu() {
 			fmt.Println("退出成功")
 			return
 		case "1":
-			runIPSelector(4, true)
+			runIPSelector(scanner, 4, true)
 		case "2":
-			runIPSelector(4, false)
+			runIPSelector(scanner, 4, false)
 		case "3":
-			runIPSelector(6, true)
+			runIPSelector(scanner, 6, true)
 		case "4":
-			runIPSelector(6, false)
+			runIPSelector(scanner, 6, false)
 		case "5":
-			runSingleSpeedTest(true)
+			runSingleSpeedTest(scanner, true)
 		case "6":
-			runSingleSpeedTest(false)
+			runSingleSpeedTest(scanner, false)
 		case "7":
 			clearCache()
 		case "8":
@@ -76,12 +76,17 @@ func showMenu() {
 }
 
 // runIPSelector 运行 IP 优选流程
-func runIPSelector(ipType int, useTLS bool) {
+func runIPSelector(scanner *bufio.Scanner, ipType int, useTLS bool) {
+	n, err := readNode(scanner, useTLS)
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
 	var bandwidth int
 	var taskNum int
 
 	fmt.Print("请设置期望的带宽大小 (默认最小 1，单位 Mbps): ")
-	scanner := bufio.NewScanner(os.Stdin)
+
 	if scanner.Scan() {
 		input := strings.TrimSpace(scanner.Text())
 		if input == "" {
@@ -97,7 +102,7 @@ func runIPSelector(ipType int, useTLS bool) {
 		}
 	}
 
-	fmt.Print("请设置 RTT 测试进程数 (默认 50，最大 100): ")
+	fmt.Print("请设置 RTT 并发数 (默认 50，最大 100): ")
 	if scanner.Scan() {
 		input := strings.TrimSpace(scanner.Text())
 		if input == "" {
@@ -108,42 +113,36 @@ func runIPSelector(ipType int, useTLS bool) {
 				fmt.Println("输入无效，已使用默认值 50")
 				taskNum = 50
 			} else if val <= 0 {
-				fmt.Println("进程数不能为 0，自动设置为默认值")
+				fmt.Println("并发数不能为 0，自动设置为默认值")
 				taskNum = 50
 			} else {
 				taskNum = val
 			}
 			if taskNum > 100 {
-				fmt.Println("超过最大进程限制，自动设置为最大值")
+				fmt.Println("超过最大并发限制，自动设置为最大值")
 				taskNum = 100
 			}
 		}
 	}
 
-	speed := bandwidth * 128
-	startTime := time.Now()
-
-	// 执行 Cloudflare 测试
-	anycast, max, avgms, dataCenter := cloudflareTest(ipType, useTLS, taskNum, speed)
-
-	if anycast == "" {
+	if taskNum == 0 || bandwidth == 0 {
 		return
 	}
-	realBandwidth := max / 128
-	endTime := time.Now()
-
-	fmt.Println()
-	if max < speed {
-		fmt.Println("最快端口（未达到期望带宽）:", anycast)
-	} else {
-		fmt.Println("优选 IP:", anycast)
+	start := time.Now()
+	best := cloudflareTest(ipType, useTLS, taskNum, bandwidth, n)
+	if best.address == "" {
+		return
 	}
-	fmt.Println("设置带宽:", bandwidth, "Mbps")
-	fmt.Println("实测带宽:", realBandwidth, "Mbps")
-	fmt.Println("峰值速度:", max, "kB/s")
-	fmt.Println("往返延迟:", avgms, "毫秒")
-	fmt.Println("数据中心:", dataCenter)
-	fmt.Println("总计用时:", int(endTime.Sub(startTime).Seconds()), "秒")
+	if n != nil {
+		fmt.Println("通过 VLESS + XHTTP + TLS 实测:", best.address)
+	} else {
+		fmt.Println("边缘测速结果（未验证代理）:", best.address)
+	}
+	if best.average*8 < float64(bandwidth) {
+		fmt.Println("未达到设置的平均带宽", bandwidth, "Mbps")
+	}
+	best.show()
+	fmt.Println("总计用时:", int(time.Since(start).Seconds()), "秒")
 }
 
 func proxyPorts(useTLS bool) []int {
@@ -165,36 +164,25 @@ func endpoint(ip string, port int) string {
 	return net.JoinHostPort(ip, strconv.Itoa(port))
 }
 
-type speedResult struct {
-	address       string
-	peakKB, tcpMs int
-	center        string
-}
-
-// 测完同一 IP 的所有端口，再判断是否达到目标带宽。峰值相同时保留先测的端口。
-func bestPort(ip string, useTLS bool, target int, ports []int, measure func(string, int, bool) (int, int, string)) (speedResult, bool) {
+func bestPort(ip string, useTLS bool, target int, ports []int, measure func(string, int, bool) (speedResult, error)) (speedResult, bool) {
 	var best speedResult
 	for _, port := range ports {
 		addr := endpoint(ip, port)
 		fmt.Println("正在测试", addr)
-		peak, ms, dc := measure(ip, port, useTLS)
-		if dc != "" {
-			dc = lookupDataCenter(dc)
+		r, err := measure(ip, port, useTLS)
+		if err != nil {
+			fmt.Printf("%s 未通过，请求成功 %d/%d (%.0f%%)，%v\n", addr, r.successes, attempts, 100*float64(r.successes)/attempts, err)
+			continue
 		}
-		fmt.Printf("%s 峰值速度 %d kB/s", addr, peak)
-		if dc != "" {
-			fmt.Printf(", 数据中心 %s", dc)
-		}
-		fmt.Println()
-		if peak > best.peakKB {
-			best = speedResult{addr, peak, ms, dc}
+		r.show()
+		if r.successes == attempts && r.average > best.average {
+			best = r
 		}
 	}
-	return best, best.peakKB > 0 && best.peakKB >= target
+	return best, best.average > 0 && best.average*8 >= float64(target)
 }
 
-// cloudflareTest 核心测试逻辑
-func cloudflareTest(ipType int, useTLS bool, taskNum int, speed int) (string, int, int, string) {
+func cloudflareTest(ipType int, useTLS bool, taskNum, bandwidth int, n *node) speedResult {
 	downloadAllData()
 	filename := dataPath("ips-v4.txt")
 	if ipType == 6 {
@@ -203,7 +191,7 @@ func cloudflareTest(ipType int, useTLS bool, taskNum int, speed int) (string, in
 	content, err := getFileContent(filename)
 	if err != nil {
 		fmt.Println("读取 IP 列表失败:", err)
-		return "", 0, 0, ""
+		return speedResult{}
 	}
 	ipList := parseIPList(content)
 	fmt.Printf("正在从 %d 个子网中随机生成 IP...\n", len(ipList))
@@ -216,7 +204,7 @@ func cloudflareTest(ipType int, useTLS bool, taskNum int, speed int) (string, in
 	for {
 		var rttResults []RTTResult
 		var ports []int
-		for {
+		for round := 0; round < 3; round++ {
 			sampled := randomSample(ipList, sampleSize)
 
 			var testIPs []string
@@ -229,13 +217,21 @@ func cloudflareTest(ipType int, useTLS bool, taskNum int, speed int) (string, in
 			ports = roundPorts(useTLS)
 			fmt.Printf("已生成 %d 个测试 IP，本轮首测端口 %d，开始 RTT 测试...\n", len(testIPs), ports[0])
 
-			rttResults = runRTTTest(testIPs, taskNum, useTLS, ports[0])
+			if len(testIPs) == 0 {
+				fmt.Println("无有效 IP，请更新地址库")
+				return speedResult{}
+			}
+			rttResults = runRTTTest(testIPs, taskNum, useTLS, ports[0], n)
 			if len(rttResults) > 0 {
 				break
 			}
-			fmt.Println("当前所有 IP 都存在 RTT 丢包，继续新的 RTT 测试...")
+			fmt.Println("本轮没有 IP 通过入口检查。")
 		}
 
+		if len(rttResults) == 0 {
+			fmt.Println("连续三轮检查失败，请确认网络、域名及证书。")
+			return speedResult{}
+		}
 		fmt.Printf("本轮测速端口 %v\n", ports)
 		for _, r := range rttResults {
 			fmt.Printf("%s 往返延迟 %d 毫秒\n", endpoint(r.IP, ports[0]), r.LatencyMs)
@@ -243,13 +239,13 @@ func cloudflareTest(ipType int, useTLS bool, taskNum int, speed int) (string, in
 
 		// 速度测试
 		for _, r := range rttResults {
-			best, ok := bestPort(r.IP, useTLS, speed, ports, runSpeedTestSimple)
-			if useTLS && best.peakKB == 0 {
-				fmt.Println("最低延迟 IP 的所有 TLS 端口均未测得有效速度。")
-				return "", 0, 0, ""
+			best, ok := bestPort(r.IP, useTLS, bandwidth, ports, n.measure)
+			if useTLS && best.average == 0 {
+				fmt.Println("该 IP 没有通过验证的端口，请检查节点、测速目标及网络。")
+				return speedResult{}
 			}
 			if useTLS || ok {
-				return best.address, best.peakKB, best.tcpMs, best.center
+				return best
 			}
 		}
 		fmt.Println("当前所有 IP 都未达到期望带宽，重新开始新一轮测试...")
@@ -278,7 +274,7 @@ type RTTResult struct {
 }
 
 // runRTTTest 运行 RTT 测试（并发，带进度显示）
-func runRTTTest(ipList []string, taskNum int, useTLS bool, port int) []RTTResult {
+func runRTTTest(ipList []string, taskNum int, useTLS bool, port int, n *node) []RTTResult {
 	if len(ipList) < taskNum {
 		taskNum = len(ipList)
 	}
@@ -306,7 +302,7 @@ func runRTTTest(ipList []string, taskNum int, useTLS bool, port int) []RTTResult
 				}
 			}()
 
-			avgMs := testRTT(ip, useTLS, port)
+			avgMs := testRTT(ip, useTLS, port, n)
 			if avgMs > 0 {
 				resultChan <- RTTResult{IP: ip, LatencyMs: avgMs}
 			}
@@ -338,122 +334,57 @@ func speedCandidates(results []RTTResult, useTLS bool) []RTTResult {
 	return results[:min(limit, len(results))]
 }
 
-// testRTT 测试单个 IP 的 RTT（TCP 连接 + 验证 CF-RAY）
-// 连续 3 次取 TCP 连接时间，取平均延迟，中间任何一次失败直接丢弃
-func testRTT(ip string, useTLS bool, port int) int {
-	var totalMs int
-	for range 3 {
-		start := time.Now()
-		conn, err := net.DialTimeout("tcp", endpoint(ip, port), 1*time.Second)
+func testRTT(ip string, useTLS bool, port int, n *node) int {
+	var total time.Duration
+	for range attempts {
+		d, _, err := n.edgeProbe(endpoint(ip, port), useTLS)
 		if err != nil {
 			return 0
 		}
-		tcpDuration := time.Since(start)
-
-		conn.SetDeadline(start.Add(1 * time.Second))
-
-		var rwc net.Conn = conn
-		if useTLS {
-			tlsConn := tls.Client(conn, &tls.Config{ServerName: "cloudflare.com", InsecureSkipVerify: true})
-			if err := tlsConn.Handshake(); err != nil {
-				conn.Close()
-				return 0
-			}
-			rwc = tlsConn
-		}
-
-		reqStr := "GET / HTTP/1.1\r\nHost: cloudflare.com\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n"
-		_, err = rwc.Write([]byte(reqStr))
-		if err != nil {
-			rwc.Close()
-			return 0
-		}
-
-		reader := bufio.NewReader(rwc)
-		resp, err := http.ReadResponse(reader, nil)
-		rwc.Close()
-		if err != nil {
-			return 0
-		}
-		resp.Body.Close()
-
-		if resp.Header.Get("CF-RAY") == "" {
-			return 0
-		}
-
-		totalMs += int(tcpDuration.Milliseconds())
+		total += d
 	}
-
-	return totalMs / 3
+	return max(1, int((total / attempts).Round(time.Millisecond).Milliseconds()))
 }
 
-// runSpeedTestSimple 简单速度测试，返回 (峰值速度 kB/s, TCP延迟ms, 三字码头)
-func runSpeedTestSimple(ip string, port int, useTLS bool) (int, int, string) {
-	var tcpMs int
-	transport := &http.Transport{
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			start := time.Now()
-			conn, err := new(net.Dialer).DialContext(ctx, "tcp", endpoint(ip, port))
-			if err == nil {
-				tcpMs = int(time.Since(start).Milliseconds())
-			}
-			return conn, err
-		},
+// 固定 TCP 目标，使用真实节点的 SNI 和 Host 验证入口。此阶段不发送节点凭证。
+func (n *node) edgeProbe(addr string, useTLS bool) (time.Duration, string, error) {
+	server, host := "cloudflare.com", "cloudflare.com"
+	if n != nil {
+		server, host = n.server, n.host
 	}
-	if useTLS {
-		transport.TLSClientConfig = &tls.Config{ServerName: speedTestDomain}
-	}
-	client := &http.Client{
-		Transport: transport,
-		Timeout:   5 * time.Second,
-	}
-
-	scheme := "http"
-	if useTLS {
-		scheme = "https"
-	}
-	testURL := fmt.Sprintf("%s://%s/%s", scheme, speedTestDomain, speedTestFile)
-
-	resp, err := client.Get(testURL)
+	start := time.Now()
+	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
 	if err != nil {
-		return 0, 0, ""
+		return 0, "", fmt.Errorf("TCP 连接失败")
+	}
+	defer conn.Close()
+	d := time.Since(start)
+	conn.SetDeadline(start.Add(4 * time.Second))
+	if useTLS {
+		secure := tls.Client(conn, &tls.Config{ServerName: server})
+		if err := secure.Handshake(); err != nil {
+			return 0, "", fmt.Errorf("入口 TLS 握手或证书验证失败")
+		}
+		conn = secure
+	}
+	req, err := http.NewRequest("GET", "https://"+host+"/cdn-cgi/trace", nil)
+	if err != nil {
+		return 0, "", fmt.Errorf("入口域名错误")
+	}
+	req.Close = true
+	if err := req.Write(conn); err != nil {
+		return 0, "", fmt.Errorf("入口请求失败")
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), req)
+	if err != nil {
+		return 0, "", fmt.Errorf("入口未响应")
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return 0, tcpMs, ""
+	ray := resp.Header.Get("CF-Ray")
+	if ray == "" {
+		return 0, "", fmt.Errorf("入口响应缺少 CF-Ray")
 	}
-
-	cfRay := resp.Header.Get("CF-RAY")
-	dataCenter := extractDataCenter(cfRay)
-
-	buf := make([]byte, 32*1024)
-	var totalBytes int64
-	var windowBytes int64
-	windowStart := time.Now()
-	maxSpeed := 0
-
-	for {
-		n, err := resp.Body.Read(buf)
-		totalBytes += int64(n)
-		windowBytes += int64(n)
-		if err != nil {
-			break
-		}
-
-		elapsed := time.Since(windowStart).Seconds()
-		if elapsed >= 1.0 {
-			speedKB := int(float64(windowBytes) / 1024 / elapsed)
-			if speedKB > maxSpeed {
-				maxSpeed = speedKB
-			}
-			windowBytes = 0
-			windowStart = time.Now()
-		}
-	}
-
-	// 最后一个不满 1 秒的窗口不参与峰值计算，避免时间过短导致速度虚高
-
-	return maxSpeed, tcpMs, dataCenter
+	return d, extractDataCenter(ray), nil
 }
 
 // extractDataCenter 从 CF-RAY 头提取三字码头
@@ -481,8 +412,7 @@ func lookupDataCenter(colo string) string {
 }
 
 // runSingleSpeedTest 单 IP 测速
-func runSingleSpeedTest(useTLS bool) {
-	scanner := bufio.NewScanner(os.Stdin)
+func runSingleSpeedTest(scanner *bufio.Scanner, useTLS bool) {
 
 	fmt.Print("请输入需要测速的 IP: ")
 	if !scanner.Scan() {
@@ -511,14 +441,18 @@ func runSingleSpeedTest(useTLS bool) {
 		port = defaultPort
 	}
 
-	addr := endpoint(ip, port)
-	fmt.Println("正在测速", addr)
-
-	speedKB, tcpMs, dc := runSpeedTestSimple(ip, port, useTLS)
-	if dc != "" {
-		fmt.Printf("%s 峰值速度 %d kB/s, TCP延迟 %dms, 数据中心=%s\n", addr, speedKB, tcpMs, lookupDataCenter(dc))
-	} else {
-		fmt.Printf("%s 峰值速度 %d kB/s, TCP延迟 %dms\n", addr, speedKB, tcpMs)
+	if net.ParseIP(ip) == nil || port > 65535 {
+		fmt.Println("IP 或端口无效")
+		return
+	}
+	n, err := readNode(scanner, useTLS)
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	best, _ := bestPort(ip, useTLS, 0, []int{port}, n.measure)
+	if n != nil && best.average > 0 {
+		fmt.Println("通过 VLESS + XHTTP + TLS 实测:", best.address)
 	}
 }
 
@@ -542,13 +476,13 @@ func updateData() {
 // ----------------------- 工具函数 -----------------------
 
 var (
-	dataDir          string
-	randomMu         sync.Mutex
-	randomGenerator  = rand.New(rand.NewSource(time.Now().UnixNano()))
-	locationMap      map[string]location
-	locationMu       sync.RWMutex
-	speedTestDomain  string
-	speedTestFile    string
+	dataDir         string
+	randomMu        sync.Mutex
+	randomGenerator = rand.New(rand.NewSource(time.Now().UnixNano()))
+	locationMap     map[string]location
+	locationMu      sync.RWMutex
+	speedTestDomain string
+	speedTestFile   string
 )
 
 type location struct {
@@ -575,6 +509,9 @@ func getURLContent(targetURL string) (string, error) {
 		return "", err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 32*1024*1024))
 	if err != nil {
 		return "", err
@@ -683,18 +620,15 @@ func downloadAllData() {
 		content, err := getURLContent("https://www.baipiao.eu.org/cloudflare/url")
 		if err != nil {
 			fmt.Println("下载测速 URL 失败:", err)
+		} else if err := saveToFile(urlFilename, content); err != nil {
+			fmt.Println("保存测速 URL 失败:", err)
 			return
 		}
-		if err := saveToFile(urlFilename, content); err != nil {
-				fmt.Println("保存测速 URL 失败:", err)
-				return
-			}
 	}
 
 	content, err := getFileContent(urlFilename)
 	if err != nil {
 		fmt.Println("读取测速 URL 失败:", err)
-		return
 	}
 	content = strings.TrimSpace(content)
 	parts := strings.SplitN(content, "/", 2)
@@ -715,12 +649,12 @@ func downloadAllData() {
 			c, err := getURLContent(item.url)
 			if err != nil {
 				fmt.Println("下载 IP 列表失败:", err)
-				return
+				continue
 			}
 			if err := saveToFile(fp, c); err != nil {
-					fmt.Println("保存 IP 列表失败:", err)
-					return
-				}
+				fmt.Println("保存 IP 列表失败:", err)
+				return
+			}
 		}
 	}
 
@@ -739,9 +673,9 @@ func downloadAllData() {
 			return
 		}
 		if err := saveToFile(fp, string(body)); err != nil {
-				fmt.Println("保存位置信息失败:", err)
-				return
-			}
+			fmt.Println("保存位置信息失败:", err)
+			return
+		}
 	}
 }
 
