@@ -53,6 +53,10 @@ func requestSample(client *http.Client, target string, size int) (*http.Response
 	if err != nil {
 		return nil, errors.New("连接、证书校验或请求超时，请检查节点和网络")
 	}
+	if err := requests.onResponse(resp, "测速目标"); err != nil {
+		resp.Body.Close()
+		return nil, err
+	}
 	if resp.StatusCode != 200 && resp.StatusCode != 206 {
 		resp.Body.Close()
 		return nil, fmt.Errorf("测速目标返回 HTTP %d", resp.StatusCode)
@@ -149,7 +153,7 @@ func (n *node) measure(ip string, port int, useTLS bool) (speedResult, error) {
 	}
 	if n != nil {
 		target = tunnelTarget
-		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second+(attempts+1)*requests.interval)
 		defer cancel()
 		open, closeNode, err := n.open(ctx, ip, port)
 		if err != nil {
@@ -161,20 +165,26 @@ func (n *node) measure(ip string, port int, useTLS bool) (speedResult, error) {
 	transport := &http.Transport{DialContext: dial, DisableKeepAlives: true, DisableCompression: true}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, Timeout: 6 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	var failure error
+	return measureRequests(client, target, r)
+}
+
+func measureRequests(client *http.Client, target string, r speedResult) (speedResult, error) {
 	for range attempts {
+		if err := requests.wait(); err != nil {
+			return r, err
+		}
 		elapsed, err := probe(client, target)
+		// A failed probe already disqualifies this port. Never retry a 429.
 		if err != nil {
-			failure = err
-			continue
+			return r, err
 		}
 		r.successes++
 		r.latency += elapsed
 	}
-	if failure != nil {
-		return r, failure
-	}
 	r.latency /= attempts
+	if err := requests.wait(); err != nil {
+		return r, err
+	}
 	client.Timeout = sampleTime
 	if err := download(client, target, &r); err != nil {
 		return r, err

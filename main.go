@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand"
@@ -38,6 +39,7 @@ func showMenu() {
 		fmt.Println("6. 单 IP 测速 (非 TLS)")
 		fmt.Println("7. 清空缓存")
 		fmt.Println("8. 更新数据")
+		fmt.Printf("9. 设置测速目标请求间隔（当前 %d 秒）\n", requests.interval/time.Second)
 		fmt.Println("0. 退出")
 		fmt.Print("请选择菜单 (默认 0): ")
 
@@ -49,6 +51,12 @@ func showMenu() {
 			input = "0"
 		}
 
+		if input != "0" && input != "9" && input != "7" {
+			if err := requests.begin(); err != nil {
+				fmt.Println(err)
+				continue
+			}
+		}
 		switch input {
 		case "0":
 			fmt.Println("退出成功")
@@ -69,6 +77,17 @@ func showMenu() {
 			clearCache()
 		case "8":
 			updateData()
+		case "9":
+			fmt.Print("请输入间隔秒数（5 到 60，默认 10）: ")
+			if !scanner.Scan() {
+				return
+			}
+			seconds, err := strconv.Atoi(strings.TrimSpace(scanner.Text()))
+			if err != nil || seconds < 5 || seconds > 60 {
+				fmt.Println("输入无效，保留当前间隔")
+				continue
+			}
+			requests.interval = time.Duration(seconds) * time.Second
 		default:
 			fmt.Println("无效输入，请重新选择")
 		}
@@ -102,19 +121,19 @@ func runIPSelector(scanner *bufio.Scanner, ipType int, useTLS bool) {
 		}
 	}
 
-	fmt.Print("请设置 RTT 并发数 (默认 50，最大 100): ")
+	fmt.Print("请设置 RTT 并发数 (默认 5，最大 100): ")
 	if scanner.Scan() {
 		input := strings.TrimSpace(scanner.Text())
 		if input == "" {
-			taskNum = 50
+			taskNum = 5
 		} else {
 			val, err := strconv.Atoi(input)
 			if err != nil {
-				fmt.Println("输入无效，已使用默认值 50")
-				taskNum = 50
+				fmt.Println("输入无效，已使用默认值 5")
+				taskNum = 5
 			} else if val <= 0 {
 				fmt.Println("并发数不能为 0，自动设置为默认值")
-				taskNum = 50
+				taskNum = 5
 			} else {
 				taskNum = val
 			}
@@ -171,7 +190,15 @@ func bestPort(ip string, useTLS bool, target int, ports []int, measure func(stri
 		fmt.Println("正在测试", addr)
 		r, err := measure(ip, port, useTLS)
 		if err != nil {
-			fmt.Printf("%s 未通过，请求成功 %d/%d (%.0f%%)，%v\n", addr, r.successes, attempts, 100*float64(r.successes)/attempts, err)
+			var limited *rateLimit
+			if errors.As(err, &limited) {
+				fmt.Println(limited)
+				if best.address != "" {
+					fmt.Println("仅比较限流前已通过的端口，未完成全部测试。")
+				}
+				return best, false
+			}
+			fmt.Printf("%s 未通过，已完成 %d 次成功探测，%v\n", addr, r.successes, err)
 			continue
 		}
 		r.show()
@@ -184,6 +211,9 @@ func bestPort(ip string, useTLS bool, target int, ports []int, measure func(stri
 
 func cloudflareTest(ipType int, useTLS bool, taskNum, bandwidth int, n *node) speedResult {
 	downloadAllData()
+	if requests.check() != nil {
+		return speedResult{}
+	}
 	filename := dataPath("ips-v4.txt")
 	if ipType == 6 {
 		filename = dataPath("ips-v6.txt")
@@ -222,6 +252,10 @@ func cloudflareTest(ipType int, useTLS bool, taskNum, bandwidth int, n *node) sp
 				return speedResult{}
 			}
 			rttResults = runRTTTest(testIPs, taskNum, useTLS, ports[0], n)
+			if err := requests.check(); err != nil {
+				fmt.Println(err)
+				return speedResult{}
+			}
 			if len(rttResults) > 0 {
 				break
 			}
@@ -240,6 +274,9 @@ func cloudflareTest(ipType int, useTLS bool, taskNum, bandwidth int, n *node) sp
 		// 速度测试
 		for _, r := range rttResults {
 			best, ok := bestPort(r.IP, useTLS, bandwidth, ports, n.measure)
+			if requests.check() != nil {
+				return best
+			}
 			if useTLS && best.average == 0 {
 				fmt.Println("该 IP 没有通过验证的端口，请检查节点、测速目标及网络。")
 				return speedResult{}
@@ -287,12 +324,16 @@ func runRTTTest(ipList []string, taskNum int, useTLS bool, port int, n *node) []
 	total := len(ipList)
 
 	for _, ip := range ipList {
-		wg.Add(1)
 		thread <- struct{}{}
+		if requests.check() != nil {
+			<-thread
+			break
+		}
+		wg.Add(1)
 		go func(ip string) {
 			defer func() {
 				<-thread
-				wg.Done()
+				defer wg.Done()
 				mu.Lock()
 				count++
 				current := count
@@ -348,6 +389,9 @@ func testRTT(ip string, useTLS bool, port int, n *node) int {
 
 // 固定 TCP 目标，使用真实节点的 SNI 和 Host 验证入口。此阶段不发送节点凭证。
 func (n *node) edgeProbe(addr string, useTLS bool) (time.Duration, string, error) {
+	if err := requests.check(); err != nil {
+		return 0, "", err
+	}
 	server, host := "cloudflare.com", "cloudflare.com"
 	if n != nil {
 		server, host = n.server, n.host
@@ -380,6 +424,9 @@ func (n *node) edgeProbe(addr string, useTLS bool) (time.Duration, string, error
 		return 0, "", fmt.Errorf("入口未响应")
 	}
 	defer resp.Body.Close()
+	if err := requests.onResponse(resp, "Cloudflare 入口"); err != nil {
+		return 0, "", err
+	}
 	ray := resp.Header.Get("CF-Ray")
 	if ray == "" {
 		return 0, "", fmt.Errorf("入口响应缺少 CF-Ray")
@@ -504,11 +551,17 @@ func dataPath(name string) string {
 var downloadClient = &http.Client{Timeout: 30 * time.Second}
 
 func getURLContent(targetURL string) (string, error) {
+	if err := requests.check(); err != nil {
+		return "", err
+	}
 	resp, err := downloadClient.Get(targetURL)
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
+	if err := requests.onResponse(resp, "地址库服务"); err != nil {
+		return "", err
+	}
 	if resp.StatusCode != 200 {
 		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
@@ -620,6 +673,9 @@ func downloadAllData() {
 		content, err := getURLContent("https://www.baipiao.eu.org/cloudflare/url")
 		if err != nil {
 			fmt.Println("下载测速 URL 失败:", err)
+			if requests.check() != nil {
+				return
+			}
 		} else if err := saveToFile(urlFilename, content); err != nil {
 			fmt.Println("保存测速 URL 失败:", err)
 			return
@@ -649,6 +705,9 @@ func downloadAllData() {
 			c, err := getURLContent(item.url)
 			if err != nil {
 				fmt.Println("下载 IP 列表失败:", err)
+				if requests.check() != nil {
+					return
+				}
 				continue
 			}
 			if err := saveToFile(fp, c); err != nil {
@@ -661,18 +720,12 @@ func downloadAllData() {
 	fp := dataPath("locations.json")
 	if _, err := os.Stat(fp); os.IsNotExist(err) {
 		fmt.Println("本地", fp, "不存在，正在下载...")
-		resp, err := downloadClient.Get("https://www.baipiao.eu.org/cloudflare/locations")
+		body, err := getURLContent("https://www.baipiao.eu.org/cloudflare/locations")
 		if err != nil {
 			fmt.Println("获取位置信息失败:", err)
 			return
 		}
-		body, err := io.ReadAll(io.LimitReader(resp.Body, 32*1024*1024))
-		resp.Body.Close()
-		if err != nil {
-			fmt.Println("读取响应内容失败:", err)
-			return
-		}
-		if err := saveToFile(fp, string(body)); err != nil {
+		if err := saveToFile(fp, body); err != nil {
 			fmt.Println("保存位置信息失败:", err)
 			return
 		}
